@@ -430,12 +430,121 @@ Sys necp_action(const uint64_t* a) {
     default: return Sys::fail(d::ENOTSUP_);
   }
 }
+// Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
+// (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
+void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
+  if (cap < 4 || name_len == 0 || name_len > 253) return;
+  char host[256];
+  memcpy(host, name, name_len);
+  host[name_len] = 0;
+  in_addr literal{};
+  if (inet_pton(AF_INET, host, &literal) == 1) {
+    memcpy(out, &literal, 4);
+    *len = 4;
+    return;
+  }
+
+  in_addr servers[4];
+  int nservers = 0;
+  if (FILE* f = fopen("/etc/resolv.conf", "r")) {
+    char line[256];
+    while (nservers < 4 && fgets(line, sizeof line, f)) {
+      char ip[64];
+      if (sscanf(line, " nameserver %63s", ip) == 1 && inet_pton(AF_INET, ip, &servers[nservers]) == 1)
+        ++nservers;
+    }
+    fclose(f);
+  }
+  if (nservers == 0) {
+    inet_pton(AF_INET, "1.1.1.1", &servers[nservers++]);
+    inet_pton(AF_INET, "8.8.8.8", &servers[nservers++]);
+  }
+
+  uint8_t pkt[512];
+  uint16_t txid = 0x1d01;
+  fill_random(reinterpret_cast<uint8_t*>(&txid), sizeof txid);
+  memset(pkt, 0, 12);
+  pkt[0] = static_cast<uint8_t>(txid >> 8);
+  pkt[1] = static_cast<uint8_t>(txid & 0xff);
+  pkt[2] = 0x01;  // RD = 1
+  pkt[5] = 0x01;  // QDCOUNT = 1
+  size_t qlen = 12;
+  const char* p = host;
+  while (*p) {
+    const char* dot = strchr(p, '.');
+    size_t l = dot ? static_cast<size_t>(dot - p) : strlen(p);
+    if (l == 0) { if (!dot) break; p = dot + 1; continue; }
+    if (l > 63 || qlen + 1 + l + 5 > sizeof pkt) return;
+    pkt[qlen++] = static_cast<uint8_t>(l);
+    memcpy(pkt + qlen, p, l);
+    qlen += l;
+    if (!dot) break;
+    p = dot + 1;
+  }
+  pkt[qlen++] = 0;
+  pkt[qlen++] = 0; pkt[qlen++] = 1;  // QTYPE = A
+  pkt[qlen++] = 0; pkt[qlen++] = 1;  // QCLASS = IN
+
+  auto skip_name = [](const uint8_t* buf, size_t blen, size_t off) -> size_t {
+    for (int hops = 0; hops < 64 && off < blen; ++hops) {
+      uint8_t b = buf[off];
+      if (b == 0) return off + 1;
+      if ((b & 0xc0) == 0xc0) return (off + 2 <= blen) ? off + 2 : blen + 1;
+      off += 1 + b;
+    }
+    return blen + 1;
+  };
+
+  for (int s = 0; s < nservers && *len == 0; ++s) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) continue;
+    timeval tv{3, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(53);
+    dst.sin_addr = servers[s];
+    uint8_t resp[512];
+    ssize_t r = -1;
+    if (sendto(fd, pkt, qlen, 0, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == static_cast<ssize_t>(qlen))
+      r = recv(fd, resp, sizeof resp, 0);
+    close(fd);
+    if (r < 12) continue;
+    if (resp[0] != pkt[0] || resp[1] != pkt[1]) continue;
+    if ((resp[3] & 0x0f) != 0) continue;  // RCODE != NOERROR
+    uint16_t qd = static_cast<uint16_t>((resp[4] << 8) | resp[5]);
+    uint16_t an = static_cast<uint16_t>((resp[6] << 8) | resp[7]);
+    size_t off = 12;
+    size_t rlen = static_cast<size_t>(r);
+    for (uint16_t i = 0; i < qd && off < rlen; ++i) {
+      off = skip_name(resp, rlen, off);
+      if (off + 4 > rlen) { off = rlen + 1; break; }
+      off += 4;
+    }
+    for (uint16_t i = 0; i < an && off < rlen && *len + 4 <= cap; ++i) {
+      off = skip_name(resp, rlen, off);
+      if (off + 10 > rlen) break;
+      uint16_t rtype = static_cast<uint16_t>((resp[off] << 8) | resp[off + 1]);
+      uint16_t rclass = static_cast<uint16_t>((resp[off + 2] << 8) | resp[off + 3]);
+      uint16_t rdlen = static_cast<uint16_t>((resp[off + 8] << 8) | resp[off + 9]);
+      off += 10;
+      if (off + rdlen > rlen) break;
+      if (rtype == 1 && rclass == 1 && rdlen == 4) {
+        memcpy(out + *len, resp + off, 4);
+        *len += 4;
+      }
+      off += rdlen;
+    }
+  }
+}
 }  // namespace
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
-// socket for AF_INET / SOCK_STREAM results, with the app's default network.
+// socket for AF_INET / SOCK_STREAM results, with the app's default network,
+// falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
@@ -457,23 +566,29 @@ Sys resolve4(const uint64_t* a) {
   char query[320];
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
   char status[4];
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0 &&
-      send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
-      !memcmp(status, "222", 4)) {
-    // Presence, flags, family, type, protocol and address length are big-endian.
-    // The sockaddr itself is native. No canonical name was requested.
-    uint32_t present;
-    struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-    static_assert(sizeof(Result) == 40);
-    while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-           recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-           ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-           result.addr.sin_family == AF_INET && !result.canon_len) {
-      memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-      *len += 4;
+  bool used_android_dns = false;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
+    used_android_dns = true;
+    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
+        !memcmp(status, "222", 4)) {
+      // Presence, flags, family, type, protocol and address length are big-endian.
+      // The sockaddr itself is native. No canonical name was requested.
+      uint32_t present;
+      struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
+      static_assert(sizeof(Result) == 40);
+      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
+             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
+             ntohl(result.header[4]) == sizeof(sockaddr_in) &&
+             result.addr.sin_family == AF_INET && !result.canon_len) {
+        memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
+        *len += 4;
+      }
     }
   }
   close(fd);
+  if (!used_android_dns) {
+    resolve4_linux_dns(name, a[5], gp<uint8_t>(a[2]), cap, len);
+  }
   return Sys::ok();
 }
 

@@ -108,7 +108,8 @@ The in-app setup guide checks your device automatically. See
 ### Running in Docker
 
 You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
-(via OrbStack, Docker Desktop, or Colima) with at least 8 GB RAM and ~40 GB free disk:
+(via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
+(on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
 
 ```sh
 docker run --rm -it \

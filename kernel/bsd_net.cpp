@@ -2,7 +2,9 @@
 
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
@@ -444,25 +446,54 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     return;
   }
 
-  in_addr servers[4];
+  struct Nameserver {
+    sockaddr_storage addr{};
+    socklen_t len = 0;
+    int family = AF_UNSPEC;
+  };
+  Nameserver servers[4];
   int nservers = 0;
   if (FILE* f = fopen("/etc/resolv.conf", "r")) {
     char line[256];
     while (nservers < 4 && fgets(line, sizeof line, f)) {
-      char ip[64];
-      if (sscanf(line, " nameserver %63s", ip) == 1 && inet_pton(AF_INET, ip, &servers[nservers]) == 1)
+      char ip[96];
+      if (sscanf(line, " nameserver %95s", ip) != 1) continue;
+      in_addr v4{};
+      if (inet_pton(AF_INET, ip, &v4) == 1) {
+        auto* sa = reinterpret_cast<sockaddr_in*>(&servers[nservers].addr);
+        sa->sin_family = AF_INET;
+        sa->sin_port = htons(53);
+        sa->sin_addr = v4;
+        servers[nservers].len = sizeof(sockaddr_in);
+        servers[nservers].family = AF_INET;
         ++nservers;
+        continue;
+      }
+      uint32_t scope = 0;
+      if (char* pct = strchr(ip, '%')) {
+        *pct = 0;
+        scope = if_nametoindex(pct + 1);
+        if (!scope) continue;
+      }
+      in6_addr v6{};
+      if (inet_pton(AF_INET6, ip, &v6) == 1) {
+        auto* sa6 = reinterpret_cast<sockaddr_in6*>(&servers[nservers].addr);
+        sa6->sin6_family = AF_INET6;
+        sa6->sin6_port = htons(53);
+        sa6->sin6_addr = v6;
+        sa6->sin6_scope_id = scope;
+        servers[nservers].len = sizeof(sockaddr_in6);
+        servers[nservers].family = AF_INET6;
+        ++nservers;
+      }
     }
     fclose(f);
   }
-  if (nservers == 0) {
-    inet_pton(AF_INET, "1.1.1.1", &servers[nservers++]);
-    inet_pton(AF_INET, "8.8.8.8", &servers[nservers++]);
-  }
+  if (nservers == 0) return;
 
   uint8_t pkt[512];
-  uint16_t txid = 0x1d01;
-  fill_random(reinterpret_cast<uint8_t*>(&txid), sizeof txid);
+  uint16_t txid = 0;
+  if (!fill_random(reinterpret_cast<uint8_t*>(&txid), sizeof txid)) return;
   memset(pkt, 0, 12);
   pkt[0] = static_cast<uint8_t>(txid >> 8);
   pkt[1] = static_cast<uint8_t>(txid & 0xff);
@@ -495,33 +526,50 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     return blen + 1;
   };
 
+  auto question_matches = [&](const uint8_t* resp, size_t rlen) -> bool {
+    if (rlen < qlen) return false;
+    // Compare QNAME labels case-insensitively and QTYPE/QCLASS exactly.
+    size_t off = 12;
+    while (off < qlen - 4) {
+      uint8_t lbl = pkt[off];
+      if (resp[off] != lbl) return false;
+      ++off;
+      if (lbl == 0) break;
+      if (off + lbl > qlen - 4) return false;
+      for (uint8_t k = 0; k < lbl; ++k) {
+        if (tolower(static_cast<unsigned char>(resp[off + k])) !=
+            tolower(static_cast<unsigned char>(pkt[off + k])))
+          return false;
+      }
+      off += lbl;
+    }
+    return off == qlen - 4 && memcmp(resp + off, pkt + off, 4) == 0;
+  };
+
   for (int s = 0; s < nservers && *len == 0; ++s) {
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int fd = socket(servers[s].family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) continue;
     timeval tv{3, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    sockaddr_in dst{};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(53);
-    dst.sin_addr = servers[s];
     uint8_t resp[512];
     ssize_t r = -1;
-    if (sendto(fd, pkt, qlen, 0, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == static_cast<ssize_t>(qlen))
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&servers[s].addr), servers[s].len) == 0 &&
+        send(fd, pkt, qlen, MSG_NOSIGNAL) == static_cast<ssize_t>(qlen)) {
       r = recv(fd, resp, sizeof resp, 0);
+    }
     close(fd);
     if (r < 12) continue;
+    size_t rlen = static_cast<size_t>(r);
     if (resp[0] != pkt[0] || resp[1] != pkt[1]) continue;
+    if ((resp[2] & 0x80) == 0) continue;  // QR must be response (1)
+    if ((resp[2] & 0x78) != 0) continue;  // OPCODE must be QUERY (0)
+    if ((resp[2] & 0x02) != 0) continue;  // TC truncated
     if ((resp[3] & 0x0f) != 0) continue;  // RCODE != NOERROR
     uint16_t qd = static_cast<uint16_t>((resp[4] << 8) | resp[5]);
     uint16_t an = static_cast<uint16_t>((resp[6] << 8) | resp[7]);
-    size_t off = 12;
-    size_t rlen = static_cast<size_t>(r);
-    for (uint16_t i = 0; i < qd && off < rlen; ++i) {
-      off = skip_name(resp, rlen, off);
-      if (off + 4 > rlen) { off = rlen + 1; break; }
-      off += 4;
-    }
+    if (qd != 1 || !question_matches(resp, rlen)) continue;
+    size_t off = qlen;
     for (uint16_t i = 0; i < an && off < rlen && *len + 4 <= cap; ++i) {
       off = skip_name(resp, rlen, off);
       if (off + 10 > rlen) break;

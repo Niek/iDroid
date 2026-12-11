@@ -29,15 +29,32 @@ if [ ! -f "$ROOT_DIR/.system-volume" ] || [ ! -f "$ROOT_DIR/private/var/.data-vo
   fi
 fi
 
-# Install optional guest daemons if mounted into /opt/idroid/guest
+# Install optional guest components if mounted under /opt/idroid/guest
+REFRESH_JOBS=0
 if [ -f /opt/idroid/guest/idroid-dns ]; then
   mkdir -p "$ROOT_DIR/usr/libexec"
   cp -f /opt/idroid/guest/idroid-dns "$ROOT_DIR/usr/libexec/idroid-dns"
   chmod 755 "$ROOT_DIR/usr/libexec/idroid-dns"
+  REFRESH_JOBS=1
 fi
 
-# Refresh launchd jobs if needed
-if [ -f "$ROOT_DIR/usr/libexec/idroid-dns" ]; then
+if [ -f /opt/idroid/guest/idroid-installd ]; then
+  mkdir -p "$ROOT_DIR/usr/libexec"
+  cp -f /opt/idroid/guest/idroid-installd "$ROOT_DIR/usr/libexec/idroid-installd"
+  chmod 755 "$ROOT_DIR/usr/libexec/idroid-installd"
+  REFRESH_JOBS=1
+fi
+
+if [ -f /opt/idroid/guest/iDroidAudio.driver/iDroidAudio ] && [ -f /opt/idroid/guest/iDroidAudio.driver/Info.plist ]; then
+  HAL_DIR="$ROOT_DIR/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
+  mkdir -p "$HAL_DIR"
+  cp -f /opt/idroid/guest/iDroidAudio.driver/iDroidAudio "$HAL_DIR/iDroidAudio"
+  cp -f /opt/idroid/guest/iDroidAudio.driver/Info.plist "$HAL_DIR/Info.plist"
+  chmod 755 "$HAL_DIR/iDroidAudio"
+  chmod 644 "$HAL_DIR/Info.plist"
+fi
+
+if [ "$REFRESH_JOBS" = "1" ]; then
   fwprep job -root "$ROOT_DIR" >/dev/null || true
 fi
 

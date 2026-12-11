@@ -22,6 +22,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
       ca-certificates \
       python3 \
       python3-pil \
+      tini \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ikernel-builder /build/ikernel /usr/local/bin/ikernel
@@ -40,4 +41,4 @@ ENV IDROID_DATA=/data \
 VOLUME ["/data"]
 EXPOSE 8080 27042 27043
 
-ENTRYPOINT ["/opt/idroid/docker/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/opt/idroid/docker/entrypoint.sh"]

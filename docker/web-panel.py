@@ -11,6 +11,7 @@ import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 from PIL import Image
 
@@ -69,6 +70,9 @@ const statusEl = document.getElementById('status');
 const metaEl = document.getElementById('meta');
 
 let down = false;
+const sendQueue = [];
+let flushing = false;
+
 function coords(e) {
   const r = img.getBoundingClientRect();
   return [
@@ -76,9 +80,42 @@ function coords(e) {
     Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
   ];
 }
-function post(path, body) {
-  fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}).catch(() => {});
+
+async function flushQueue() {
+  if (flushing) return;
+  flushing = true;
+  try {
+    while (sendQueue.length > 0) {
+      const item = sendQueue.shift();
+      try {
+        await fetch(item.path, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(item.body),
+        });
+      } catch (_) {}
+    }
+  } finally {
+    flushing = false;
+  }
 }
+
+function post(path, body) {
+  // Coalesce consecutive move events already queued while keeping down/up/cancel strictly ordered.
+  if (
+    path === '/api/touch' &&
+    body.phase === 1 &&
+    sendQueue.length > 0 &&
+    sendQueue[sendQueue.length - 1].path === '/api/touch' &&
+    sendQueue[sendQueue.length - 1].body.phase === 1
+  ) {
+    sendQueue[sendQueue.length - 1].body = body;
+  } else {
+    sendQueue.push({path, body});
+  }
+  flushQueue();
+}
+
 img.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   img.setPointerCapture(e.pointerId);
@@ -102,7 +139,7 @@ img.addEventListener('pointercancel', endPointer);
 
 function sendKey(name) { post('/api/key', {name}); }
 function homeSwipe() { post('/api/swipe', {x0: 0.5, y0: 0.995, x1: 0.5, y1: 0.4, duration: 0.25}); }
-function controlCenter() { post('/api/swipe', {x0: 0.85, y0: 0.02, x1: 0.85, y1: 0.45, duration: 0.25}); }
+function controlCenter() { post('/api/swipe', {x0: 0.85, y0: 0.0, x1: 0.85, y1: 0.45, duration: 0.25}); }
 
 async function pollStatus() {
   try {
@@ -238,10 +275,39 @@ class PanelBridge:
         self.touch(2, x1, y1)
 
 
+def _host_matches(url_header: str, host_header: str) -> bool:
+    parsed = urlparse(url_header)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    return parsed.netloc.lower() == host_header.strip().lower()
+
+
 def make_handler(bridge: PanelBridge):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, fmt, *args):
             pass
+
+        def _same_origin_ok(self) -> bool:
+            host = self.headers.get("Host", "").strip()
+            if not host:
+                return False
+            sec_fetch_site = self.headers.get("Sec-Fetch-Site")
+            if sec_fetch_site is not None and sec_fetch_site.strip().lower() != "same-origin":
+                return False
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                if origin.strip().lower() == "null" or not _host_matches(origin, host):
+                    return False
+            else:
+                referer = self.headers.get("Referer")
+                if referer is not None and not _host_matches(referer, host):
+                    return False
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return False
+            return True
 
         def do_GET(self):
             if self.path in ("/", "/index.html"):
@@ -279,9 +345,11 @@ def make_handler(bridge: PanelBridge):
                 self.end_headers()
                 self.wfile.write(jpg)
             elif self.path == "/stream.mjpg":
+                self.close_connection = True
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 last_seq = -1
                 try:
@@ -305,6 +373,9 @@ def make_handler(bridge: PanelBridge):
                 self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self):
+            if not self._same_origin_ok():
+                self.send_error(HTTPStatus.FORBIDDEN, "cross-origin or non-JSON control request rejected")
+                return
             n = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(n) if n > 0 else b"{}"
             try:
@@ -332,6 +403,7 @@ def make_handler(bridge: PanelBridge):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
     return Handler

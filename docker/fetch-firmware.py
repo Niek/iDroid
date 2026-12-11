@@ -8,11 +8,14 @@ inside a headless Linux Docker container without downloading unneeded IPSW paylo
 
 import argparse
 import os
+import re
 import struct
 import sys
 import time
 import urllib.request
 import zlib
+
+CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
 
 DEVICES = {
     "iPhone14,7": {
@@ -43,16 +46,55 @@ DEVICES = {
 }
 
 
+def parse_content_range(resp) -> tuple[int, int, int | None]:
+    if resp.status != 206:
+        raise RuntimeError(f"server ignored Range request (HTTP {resp.status}, expected 206)")
+    cr = resp.headers.get("Content-Range", "").strip()
+    m = CONTENT_RANGE_RE.match(cr)
+    if not m:
+        raise RuntimeError(f"missing or invalid Content-Range header: {cr!r}")
+    r_start, r_end = int(m.group(1)), int(m.group(2))
+    r_total = None if m.group(3) == "*" else int(m.group(3))
+    if r_end < r_start:
+        raise RuntimeError(f"malformed Content-Range: {cr!r}")
+    return r_start, r_end, r_total
+
+
 def http_range(url: str, start: int, end: int | None = None, tail: int | None = None) -> bytes:
     if tail is not None:
         hdr = f"bytes=-{tail}"
+        max_bytes = tail
     elif end is not None:
+        if end < start:
+            raise ValueError(f"invalid range {start}-{end}")
         hdr = f"bytes={start}-{end}"
+        max_bytes = end - start + 1
     else:
-        hdr = f"bytes={start}-"
+        raise ValueError("either end or tail must be specified for bounded metadata range read")
+
     req = urllib.request.Request(url, headers={"Range": hdr, "User-Agent": "iDroid-docker/1.0"})
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read()
+        r_start, r_end, r_total = parse_content_range(resp)
+        r_len = r_end - r_start + 1
+        if tail is not None:
+            if r_len > tail or (r_total is not None and r_end != r_total - 1):
+                raise RuntimeError(
+                    f"unexpected tail Content-Range bytes {r_start}-{r_end}/{r_total} for tail={tail}"
+                )
+        else:
+            if r_start != start or r_end != end:
+                raise RuntimeError(
+                    f"unexpected Content-Range bytes {r_start}-{r_end}/{r_total} (wanted {start}-{end})"
+                )
+        buf = bytearray()
+        while len(buf) < r_len:
+            chunk = resp.read(min(65536, r_len - len(buf)))
+            if not chunk:
+                break
+            buf += chunk
+        if len(buf) != r_len or len(buf) > max_bytes:
+            raise RuntimeError(f"short/unexpected range body: got {len(buf)} bytes, expected {r_len}")
+        return bytes(buf)
 
 
 def parse_zip_plan(url: str, expected_members: dict[str, int]) -> list[dict]:
@@ -160,10 +202,12 @@ def fetch_member(url: str, out_dir: str, m: dict) -> None:
     total = m["csize"]
     retries = 0
     while have < total:
+        want_start = m["data"] + have
+        want_end = m["data"] + total - 1
         req = urllib.request.Request(
             url,
             headers={
-                "Range": f"bytes={m['data'] + have}-{m['data'] + total - 1}",
+                "Range": f"bytes={want_start}-{want_end}",
                 "User-Agent": "iDroid-docker/1.0",
             },
         )
@@ -171,24 +215,31 @@ def fetch_member(url: str, out_dir: str, m: dict) -> None:
         last_log = t0
         last_bytes = have
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "ab") as f:
-                while have < total:
-                    buf = resp.read(min(1 << 20, total - have))
-                    if not buf:
-                        break
-                    f.write(buf)
-                    have += len(buf)
-                    now = time.monotonic()
-                    if now - last_log >= 5.0:
-                        rate = (have - last_bytes) / (now - last_log) / (1024 * 1024)
-                        pct = have * 100.0 / total
-                        print(
-                            f"[fetch] {m['basename']}: {pct:5.1f}% "
-                            f"({have / (1024**2):.1f}/{total / (1024**2):.1f} MiB, {rate:.1f} MiB/s)",
-                            flush=True,
-                        )
-                        last_log = now
-                        last_bytes = have
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                r_start, r_end, _ = parse_content_range(resp)
+                if r_start != want_start or r_end != want_end:
+                    raise RuntimeError(
+                        f"{m['basename']}: unexpected Content-Range {r_start}-{r_end} "
+                        f"(wanted {want_start}-{want_end})"
+                    )
+                with open(part, "ab") as f:
+                    while have < total:
+                        buf = resp.read(min(1 << 20, total - have))
+                        if not buf:
+                            break
+                        f.write(buf)
+                        have += len(buf)
+                        now = time.monotonic()
+                        if now - last_log >= 5.0:
+                            rate = (have - last_bytes) / (now - last_log) / (1024 * 1024)
+                            pct = have * 100.0 / total
+                            print(
+                                f"[fetch] {m['basename']}: {pct:5.1f}% "
+                                f"({have / (1024**2):.1f}/{total / (1024**2):.1f} MiB, {rate:.1f} MiB/s)",
+                                flush=True,
+                            )
+                            last_log = now
+                            last_bytes = have
             retries = 0
         except Exception as e:
             retries += 1
